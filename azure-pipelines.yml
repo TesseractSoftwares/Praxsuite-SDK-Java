@@ -25,14 +25,9 @@ pool:
   name: tesseract-buildpool
 
 variables:
-  # Los secretos de publicacion salian de prax-cicd-kv, que vive en la
-  # suscripcion de Azure bloqueada el 2026-09-15. Ahora vienen de Secret Manager
-  # de GCP, donde los 46 secretos de ese vault ya estaban replicados desde el
-  # 2026-09-09: una sola fuente de verdad, no dos copias que se desincronizan.
-  # El grupo gcp-migration aporta GCP_SA_KEY_B64.
-  - group: gcp-migration
-  - name: gcpProject
-    value: 'praxsuite-prod'
+  # Grupo NATIVO de ADO `secretos-ci` (Library): secretos de CI que antes
+  # venian de Secret Manager de GCP. Los lee .azure/templates/gcp-secrets.yml.
+  - group: secretos-ci
   - name: isMaster
     value: $[eq(variables['Build.SourceBranch'], 'refs/heads/master')]
   - name: githubRepo
@@ -44,14 +39,14 @@ variables:
   - name: jdkRelease
     value: 'jdk-21.0.12.1%2B1'
 
-  # Los tres MAVEN-* viven en Secret Manager de GCP, asi que esto sigue on.
+  # Los MAVEN-* viven en el grupo secretos-ci y la llave de firma en el secure
+  # file maven-signing-key.asc, asi que esto sigue on.
   #
   # La compuerta conserva su razon de ser: AzureKeyVault@2 fallaba la tarea si
   # faltaba un nombre del SecretsFilter, y apagar Central era como se evitaba
   # que eso tumbara el resto del pipeline. gcp-secrets.yml se comporta igual
-  # -- `gcloud secrets versions access` falla si el secreto no existe, y la
-  # plantilla ademas rechaza un valor vacio -- asi que sacar un MAVEN-* de
-  # Secret Manager sigue exigiendo bajar esta compuerta a mano.
+  # -- falla si el nombre no esta en el grupo o viene vacio -- asi que sacar un
+  # MAVEN-* de secretos-ci sigue exigiendo bajar esta compuerta a mano.
   - name: publishToCentral
     value: 'true'
 
@@ -422,22 +417,25 @@ stages:
               MAVEN-CENTRAL-TOKEN: cicd-maven-central-token
               PRAXSPACE-INGEST-URL: cicd-praxspace-ingest-url
 
+        # La llave de firma es un SECURE FILE y no una variable del pipeline: el
+        # export armado pesa ~3,5 KB y las variables de ADO no son lugar para un
+        # blob de ese tamano. La tarea la deja en el temp del agente y la borra
+        # al terminar el job.
+        - task: DownloadSecureFile@1
+          name: signingKey
+          displayName: 'Bajar la llave de firma'
+          inputs:
+            secureFile: 'maven-signing-key.asc'
+
         - script: |
             set -e
             chmod +x ./gradlew
 
-            # La llave de firma se baja DIRECTO A UN ARCHIVO y no pasa por una
-            # variable del pipeline: son 4664 caracteres y ##vso[task.setvariable]
-            # no es el lugar para un blob de ese tamano. Secret Manager no tiene
-            # el tope de 4096 que si tienen las variables de ADO.
-            KEY_FILE="$(Agent.TempDirectory)/signing-key.asc"
-            gcloud secrets versions access latest \
-              --secret=cicd-maven-signing-key-b64 \
-              --project="$(gcpProject)" | base64 -d > "$KEY_FILE"
-            # A truncated or wrongly-encoded secret produces a file that is not a key at all, and
-            # Gradle's failure for that case is opaque. Check the armour header instead.
+            KEY_FILE="$(signingKey.secureFilePath)"
+            # A wrongly-uploaded file is not a key at all, and Gradle's failure for that case is
+            # opaque. Check the armour header instead.
             if ! head -1 "$KEY_FILE" | grep -q 'BEGIN PGP PRIVATE KEY BLOCK'; then
-              echo "##vso[task.logissue type=error]cicd-maven-signing-key-b64 no decodifica a una llave PGP armada. Vuelve a cargarlo como base64 del export armado completo."
+              echo "##vso[task.logissue type=error]maven-signing-key.asc no es una llave PGP armada. Vuelve a subir el export armado completo."
               exit 1
             fi
 
